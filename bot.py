@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Telegram-бот приёма заявок на вязаные изделия.
+
+Работает на одной лишь стандартной библиотеке Python 3.9+ (без pip install).
+Запуск:  BOT_TOKEN=... OWNER_ID=... python3 bot.py
+"""
+import html
+import json
+import logging
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+import config
+
+log = logging.getLogger("crochet-bot")
+
+MAX_TEXT = 800  # максимум символов в одном ответе клиента
+
+STATUS_LABELS = {
+    "new": "🆕 новая",
+    "accepted": "✅ принята",
+    "clarify": "❓ нужны уточнения",
+    "rejected": "❌ отклонена",
+    "done": "🎁 готова",
+}
+
+CLIENT_NOTES = {
+    "accepted": "✅ Мастерица приняла вашу заявку №{id} и скоро напишет вам про цену и сроки.",
+    "clarify": "❓ По заявке №{id} у мастерицы есть уточняющие вопросы — она напишет вам в личные сообщения.",
+    "rejected": "К сожалению, взять заявку №{id} сейчас не получится. Спасибо, что обратились! 🤍",
+    "done": "🎁 Ваше изделие по заявке №{id} готово! Мастерица свяжется с вами, чтобы договориться о передаче.",
+}
+
+DEADLINES = {"free": "Не срочно", "month": "В течение месяца", "date": "К определённой дате"}
+
+
+class APIError(Exception):
+    pass
+
+
+class TelegramAPI:
+    """Тонкая обёртка над Bot API (JSON поверх HTTPS, только urllib)."""
+
+    def __init__(self, token):
+        self.base = "https://api.telegram.org/bot%s/" % token
+
+    def call(self, method, _socket_timeout=45, **params):
+        params = {k: v for k, v in params.items() if v is not None}
+        req = urllib.request.Request(
+            self.base + method,
+            data=json.dumps(params).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_socket_timeout) as resp:
+                data = json.load(resp)
+        except urllib.error.HTTPError as e:
+            try:
+                data = json.load(e)
+            except Exception:
+                data = {"ok": False, "description": "HTTP %s" % e.code}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise APIError("network: %s" % e)
+        if not data.get("ok"):
+            raise APIError(data.get("description", "unknown error"))
+        return data["result"]
+
+
+class DB:
+    def __init__(self, path):
+        self.conn = sqlite3.connect(path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS orders(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                full_name TEXT,
+                item TEXT, colors TEXT, details TEXT, deadline TEXT, comment TEXT,
+                photo_file_id TEXT,
+                status TEXT NOT NULL DEFAULT 'new',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS state(
+                user_id INTEGER PRIMARY KEY,
+                step TEXT NOT NULL,
+                data TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    # --- состояние диалога ---
+    def get_state(self, uid):
+        row = self.conn.execute("SELECT step, data FROM state WHERE user_id=?", (uid,)).fetchone()
+        if not row:
+            return None
+        return {"step": row["step"], "data": json.loads(row["data"])}
+
+    def set_state(self, uid, step, data):
+        self.conn.execute(
+            "INSERT INTO state(user_id, step, data) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET step=excluded.step, data=excluded.data",
+            (uid, step, json.dumps(data, ensure_ascii=False)),
+        )
+        self.conn.commit()
+
+    def clear_state(self, uid):
+        self.conn.execute("DELETE FROM state WHERE user_id=?", (uid,))
+        self.conn.commit()
+
+    # --- заявки ---
+    def create_order(self, user, data):
+        cur = self.conn.execute(
+            "INSERT INTO orders(user_id, username, full_name, item, colors, details, deadline, comment,"
+            " photo_file_id, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                user["id"],
+                user.get("username"),
+                " ".join(filter(None, [user.get("first_name"), user.get("last_name")])),
+                data.get("item"),
+                data.get("colors"),
+                data.get("details"),
+                data.get("deadline"),
+                data.get("comment"),
+                data.get("photo"),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_order(self, oid):
+        return self.conn.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+
+    def set_status(self, oid, status):
+        self.conn.execute("UPDATE orders SET status=? WHERE id=?", (status, oid))
+        self.conn.commit()
+
+    def recent_orders(self, user_id=None, open_only=False, limit=10):
+        sql = "SELECT * FROM orders"
+        where, args = [], []
+        if user_id is not None:
+            where.append("user_id=?")
+            args.append(user_id)
+        if open_only:
+            where.append("status IN ('new','accepted','clarify')")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return self.conn.execute(sql, args).fetchall()
+
+    def count_since(self, user_id, since):
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM orders WHERE user_id=? AND created_at>=?",
+            (user_id, since.isoformat()),
+        ).fetchone()
+        return row["n"]
+
+
+# ---------- вспомогательные функции ----------
+def esc(s):
+    return html.escape(s or "", quote=False)
+
+
+def clip(s):
+    return (s or "").strip()[:MAX_TEXT]
+
+
+def btn(text, data=None, url=None):
+    b = {"text": text}
+    if url:
+        b["url"] = url
+    else:
+        b["callback_data"] = data
+    return b
+
+
+def kb(*rows):
+    return {"inline_keyboard": [list(r) for r in rows]}
+
+
+def menu_kb():
+    return kb(
+        [btn("🧶 Каталог", "cat")],
+        [btn("✍️ Заказать своё изделие", "order:custom")],
+        [btn("📦 Мои заявки", "my"), btn("ℹ️ Как заказать", "how")],
+    )
+
+
+class Bot:
+    def __init__(self, api, db, cfg=config):
+        self.api = api
+        self.db = db
+        self.cfg = cfg
+        self.catalog = {i["id"]: i for i in cfg.CATALOG}
+
+    # ----- отправка -----
+    def send(self, chat_id, text, markup=None, photo=None):
+        try:
+            if photo:
+                try:
+                    return self.api.call(
+                        "sendPhoto", chat_id=chat_id, photo=photo,
+                        caption=text[:1000], parse_mode="HTML", reply_markup=markup,
+                    )
+                except APIError as e:
+                    log.warning("sendPhoto failed (%s), sending text instead", e)
+            return self.api.call(
+                "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+                reply_markup=markup, disable_web_page_preview=True,
+            )
+        except APIError as e:
+            log.warning("send to %s failed: %s", chat_id, e)
+            return None
+
+    def answer_cb(self, cb_id, text=None):
+        try:
+            self.api.call("answerCallbackQuery", callback_query_id=cb_id, text=text)
+        except APIError:
+            pass
+
+    # ----- маршрутизация -----
+    def process_update(self, upd):
+        if "callback_query" in upd:
+            self.handle_callback(upd["callback_query"])
+        elif "message" in upd:
+            self.handle_message(upd["message"])
+
+    def is_owner(self, uid):
+        return bool(self.cfg.OWNER_ID) and uid == self.cfg.OWNER_ID
+
+    # ----- сообщения -----
+    def handle_message(self, m):
+        if m["chat"].get("type") != "private" or "from" not in m:
+            return
+        chat = m["chat"]["id"]
+        user = m["from"]
+        uid = user["id"]
+        text = (m.get("text") or "").strip()
+
+        if text.startswith("/"):
+            return self.handle_command(m, text)
+
+        st = self.db.get_state(uid)
+        if not st:
+            if m.get("photo") and self.is_owner(uid):
+                fid = m["photo"][-1]["file_id"]
+                self.send(chat, "file_id этой фотографии (вставьте в поле photo в config.py):\n<code>%s</code>" % esc(fid))
+            else:
+                self.send(chat, "Нажмите кнопку ниже 👇", menu_kb())
+            return
+
+        step, data = st["step"], st["data"]
+        photo = m["photo"][-1]["file_id"] if m.get("photo") else None
+
+        if step == "comment":
+            comment = clip(text or m.get("caption"))
+            if not comment and not photo:
+                return self.send(chat, "Пришлите текст или фото, либо нажмите «Пропустить».", self.skip_kb())
+            data["comment"] = comment
+            if photo:
+                data["photo"] = photo
+            return self.show_confirm(chat, uid, data)
+
+        if step == "confirm":
+            return self.send(chat, "Нажмите «Отправить» или «Отмена» под заявкой 👆")
+
+        if not text:
+            return self.send(chat, "Пожалуйста, ответьте текстом 🙂")
+        text = clip(text)
+
+        if step == "custom_desc":
+            data["item"] = "Своё изделие: " + text
+            self.next_step(chat, uid, data, "colors")
+        elif step == "colors":
+            data["colors"] = text
+            self.next_step(chat, uid, data, "details")
+        elif step == "details":
+            data["details"] = text
+            self.next_step(chat, uid, data, "deadline")
+        elif step in ("deadline", "deadline_text"):
+            data["deadline"] = text
+            self.next_step(chat, uid, data, "comment")
+
+    def handle_command(self, m, text):
+        chat = m["chat"]["id"]
+        uid = m["from"]["id"]
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower()
+
+        if cmd == "/start":
+            self.db.clear_state(uid)
+            payload = parts[1] if len(parts) > 1 else ""
+            if payload.startswith("item_") and payload[5:] in self.catalog:
+                return self.show_item(chat, payload[5:])
+            return self.send(chat, self.cfg.WELCOME.format(shop=esc(self.cfg.SHOP_NAME)), menu_kb())
+        if cmd == "/id":
+            return self.send(chat, "Ваш Telegram ID: <code>%d</code>" % uid)
+        if cmd == "/cancel":
+            self.db.clear_state(uid)
+            return self.send(chat, "Хорошо, отменила. Возвращаемся в меню.", menu_kb())
+        if cmd == "/orders" and self.is_owner(uid):
+            rows = self.db.recent_orders(open_only=True, limit=15)
+            if not rows:
+                return self.send(chat, "Открытых заявок нет 🎉")
+            lines = ["<b>Открытые заявки</b>"]
+            for r in rows:
+                lines.append("№%d · %s · %s · %s" % (r["id"], STATUS_LABELS[r["status"]], esc(r["full_name"]), esc(r["item"])[:60]))
+            return self.send(chat, "\n".join(lines))
+        if cmd == "/myorders":
+            return self.show_my_orders(chat, uid)
+        return self.send(chat, "Не знаю такой команды. Нажмите кнопку ниже 👇", menu_kb())
+
+    # ----- коллбэки -----
+    def handle_callback(self, cb):
+        data = cb.get("data") or ""
+        user = cb["from"]
+        uid = user["id"]
+        msg = cb.get("message")
+        if not msg:
+            return self.answer_cb(cb["id"])
+        chat = msg["chat"]["id"]
+
+        if data.startswith("st:"):
+            return self.owner_status(cb, data)
+
+        self.answer_cb(cb["id"])
+
+        if data == "menu":
+            self.db.clear_state(uid)
+            self.send(chat, "Чем могу помочь?", menu_kb())
+        elif data == "cat":
+            self.show_catalog(chat)
+        elif data.startswith("item:"):
+            self.show_item(chat, data[5:])
+        elif data.startswith("order:"):
+            self.start_order(chat, user, data[6:])
+        elif data.startswith("dl:"):
+            self.pick_deadline(chat, uid, data[3:])
+        elif data == "skip":
+            st = self.db.get_state(uid)
+            if st and st["step"] == "comment":
+                self.show_confirm(chat, uid, st["data"])
+        elif data == "ok":
+            self.confirm_order(chat, user)
+        elif data == "cancel":
+            self.db.clear_state(uid)
+            self.send(chat, "Заявка отменена. Возвращаемся в меню.", menu_kb())
+        elif data == "my":
+            self.show_my_orders(chat, uid)
+        elif data == "how":
+            self.send(chat, self.cfg.HOW_IT_WORKS, kb([btn("🧶 Каталог", "cat")], [btn("✍️ Заказать своё", "order:custom")]))
+
+    # ----- каталог -----
+    def show_catalog(self, chat):
+        rows = [[btn("%s · от %s %s" % (i["title"], i["price_from"], self.cfg.CURRENCY), "item:" + i["id"])] for i in self.cfg.CATALOG]
+        rows.append([btn("✍️ Нужно что-то особенное", "order:custom")])
+        self.send(chat, "<b>Каталог</b>\nВыберите изделие, чтобы посмотреть подробности:", kb(*rows))
+
+    def show_item(self, chat, item_id):
+        item = self.catalog.get(item_id)
+        if not item:
+            return self.send(chat, "Это изделие больше не в каталоге.", menu_kb())
+        text = "<b>%s</b>\n%s\n\n💰 от %s %s (ориентир — точную цену назовёт мастерица)" % (
+            esc(item["title"]), esc(item["desc"]), item["price_from"], self.cfg.CURRENCY)
+        markup = kb([btn("🧶 Заказать такое", "order:" + item_id)], [btn("← Каталог", "cat")])
+        self.send(chat, text, markup, photo=item.get("photo") or None)
+
+    # ----- оформление заявки -----
+    def start_order(self, chat, user, what):
+        uid = user["id"]
+        since = datetime.now(timezone.utc) - timedelta(hours=24)
+        if self.db.count_since(uid, since) >= self.cfg.MAX_ORDERS_PER_DAY:
+            return self.send(chat, "Вы уже отправили несколько заявок за сутки — мастерица скоро ответит. Попробуйте завтра 🙂", menu_kb())
+        if what == "custom":
+            self.db.set_state(uid, "custom_desc", {})
+            return self.send(chat, "Расскажите, что хотите связать: что это за изделие, для кого, в каком стиле?\n(Отменить: /cancel)")
+        item = self.catalog.get(what)
+        if not item:
+            return self.send(chat, "Это изделие больше не в каталоге.", menu_kb())
+        self.next_step(chat, uid, {"item": item["title"]}, "colors")
+
+    def next_step(self, chat, uid, data, step):
+        self.db.set_state(uid, step, data)
+        if step == "colors":
+            self.send(chat, "В каких цветах хотите изделие? Опишите словами, например: «молочный и мятный».")
+        elif step == "details":
+            self.send(chat, "Размер и параметры? Например: рост игрушки, обхват головы, длина изделия. Если не знаете — напишите «не знаю», мастерица подскажет.")
+        elif step == "deadline":
+            self.send(chat, "К какому сроку нужно?", kb(
+                [btn(DEADLINES["free"], "dl:free")],
+                [btn(DEADLINES["month"], "dl:month")],
+                [btn(DEADLINES["date"], "dl:date")],
+            ))
+        elif step == "comment":
+            self.send(chat, "Есть пожелания или фото-референс? Пришлите текст или фото — либо нажмите «Пропустить».", self.skip_kb())
+
+    def skip_kb(self):
+        return kb([btn("Пропустить →", "skip")])
+
+    def pick_deadline(self, chat, uid, code):
+        st = self.db.get_state(uid)
+        if not st or st["step"] not in ("deadline", "deadline_text") or code not in DEADLINES:
+            return
+        data = st["data"]
+        if code == "date":
+            self.db.set_state(uid, "deadline_text", data)
+            return self.send(chat, "Напишите дату или месяц, к которому нужно изделие.")
+        data["deadline"] = DEADLINES[code]
+        self.next_step(chat, uid, data, "comment")
+
+    def summary(self, d, title):
+        lines = [
+            title,
+            "🎁 Изделие: %s" % esc(d.get("item")),
+            "🎨 Цвета: %s" % esc(d.get("colors")),
+            "📏 Параметры: %s" % esc(d.get("details")),
+            "⏳ Срок: %s" % esc(d.get("deadline")),
+            "💬 Пожелания: %s" % (esc(d.get("comment")) or "—"),
+        ]
+        if d.get("photo"):
+            lines.append("📷 Фото-референс прикреплено")
+        return "\n".join(lines)
+
+    def show_confirm(self, chat, uid, data):
+        self.db.set_state(uid, "confirm", data)
+        self.send(chat, self.summary(data, "<b>Проверьте заявку:</b>"), kb(
+            [btn("✅ Отправить мастерице", "ok")],
+            [btn("✖️ Отмена", "cancel")],
+        ))
+
+    def confirm_order(self, chat, user):
+        uid = user["id"]
+        st = self.db.get_state(uid)
+        if not st or st["step"] != "confirm":
+            return
+        oid = self.db.create_order(user, st["data"])
+        self.db.clear_state(uid)
+        self.send(chat, "Заявка №%d отправлена! 🧶 Мастерица ответит вам в ближайшее время — следите за сообщениями в этом чате." % oid, menu_kb())
+        self.notify_owner(self.db.get_order(oid))
+
+    # ----- мастерица -----
+    def order_text(self, o):
+        who = esc(o["full_name"]) or "Без имени"
+        if o["username"]:
+            who += " (@%s)" % esc(o["username"])
+        lines = [
+            "🧶 <b>Заявка №%d</b> · %s" % (o["id"], STATUS_LABELS[o["status"]]),
+            "👤 %s" % who,
+            "🎁 Изделие: %s" % esc(o["item"]),
+            "🎨 Цвета: %s" % esc(o["colors"]),
+            "📏 Параметры: %s" % esc(o["details"]),
+            "⏳ Срок: %s" % esc(o["deadline"]),
+            "💬 Пожелания: %s" % (esc(o["comment"]) or "—"),
+        ]
+        created = datetime.fromisoformat(o["created_at"]).astimezone(timezone(timedelta(hours=self.cfg.TIMEZONE_HOURS)))
+        lines.append("🕐 %s" % created.strftime("%d.%m.%Y %H:%M"))
+        return "\n".join(lines)
+
+    def owner_kb(self, o):
+        link = "https://t.me/%s" % o["username"] if o["username"] else "tg://user?id=%d" % o["user_id"]
+        oid = o["id"]
+        return kb(
+            [btn("✅ Принять", "st:%d:accepted" % oid), btn("❓ Уточнить", "st:%d:clarify" % oid)],
+            [btn("🎁 Готово", "st:%d:done" % oid), btn("❌ Отказать", "st:%d:rejected" % oid)],
+            [btn("💬 Написать клиенту", url=link)],
+        )
+
+    def notify_owner(self, o):
+        if not self.cfg.OWNER_ID:
+            log.warning("OWNER_ID не задан — заявка №%d сохранена, но уведомление не отправлено", o["id"])
+            return
+        self.send(self.cfg.OWNER_ID, self.order_text(o), self.owner_kb(o))
+        if o["photo_file_id"]:
+            try:
+                self.api.call("sendPhoto", chat_id=self.cfg.OWNER_ID, photo=o["photo_file_id"], caption="Референс к заявке №%d" % o["id"])
+            except APIError as e:
+                log.warning("не удалось отправить фото: %s", e)
+
+    def owner_status(self, cb, data):
+        if not self.is_owner(cb["from"]["id"]):
+            return self.answer_cb(cb["id"], "Эта кнопка только для мастерицы")
+        try:
+            _, oid, status = data.split(":")
+            oid = int(oid)
+        except ValueError:
+            return self.answer_cb(cb["id"])
+        o = self.db.get_order(oid)
+        if not o or status not in CLIENT_NOTES:
+            return self.answer_cb(cb["id"], "Заявка не найдена")
+        if o["status"] == status:
+            return self.answer_cb(cb["id"], "Этот статус уже стоит")
+        self.db.set_status(oid, status)
+        o = self.db.get_order(oid)
+        self.answer_cb(cb["id"], "Статус обновлён")
+        msg = cb["message"]
+        try:
+            self.api.call("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+                          text=self.order_text(o), parse_mode="HTML", reply_markup=self.owner_kb(o))
+        except APIError as e:
+            log.warning("edit failed: %s", e)
+        self.send(o["user_id"], CLIENT_NOTES[status].format(id=oid), menu_kb())
+
+    def show_my_orders(self, chat, uid):
+        rows = self.db.recent_orders(user_id=uid, limit=5)
+        if not rows:
+            return self.send(chat, "У вас пока нет заявок.", menu_kb())
+        lines = ["<b>Ваши заявки</b>"]
+        for r in rows:
+            lines.append("№%d · %s · %s" % (r["id"], STATUS_LABELS[r["status"]], esc(r["item"])[:60]))
+        self.send(chat, "\n".join(lines), menu_kb())
+
+
+def run():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if not config.BOT_TOKEN:
+        sys.exit("Не задан BOT_TOKEN (переменная окружения). Токен выдаёт @BotFather.")
+    if not config.OWNER_ID:
+        log.warning("OWNER_ID не задан: напишите боту /id, затем перезапустите с OWNER_ID=<ваш id>")
+    api = TelegramAPI(config.BOT_TOKEN)
+    bot = Bot(api, DB(config.DB_PATH))
+    try:
+        api.call("deleteWebhook")
+        me = api.call("getMe")
+        log.info("Бот запущен: @%s", me.get("username"))
+    except APIError as e:
+        sys.exit("Не удалось подключиться к Telegram: %s" % e)
+
+    offset = None
+    while True:
+        try:
+            # timeout=30 — долгий опрос на стороне Telegram; сокет ждёт чуть дольше (45 с)
+            updates = api.call("getUpdates", offset=offset, timeout=30,
+                               allowed_updates=["message", "callback_query"])
+        except APIError as e:
+            log.warning("getUpdates: %s", e)
+            time.sleep(3)
+            continue
+        for upd in updates:
+            offset = upd["update_id"] + 1
+            try:
+                bot.process_update(upd)
+            except Exception:
+                log.exception("Ошибка при обработке обновления %s", upd.get("update_id"))
+
+
+if __name__ == "__main__":
+    run()
