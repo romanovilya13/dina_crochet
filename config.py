@@ -2,8 +2,8 @@
 import os
 
 # --- Секреты (задаются переменными окружения, в код не вписывать) ---
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")          # токен от @BotFather
-OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)  # Telegram ID мастерицы (узнать: команда /id у бота)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9112477267:AAGVCf4ZR_CbYygd0000Dp-tDoG_89KukLg")          # токен от @BotFather
+OWNER_ID = int(os.environ.get("OWNER_ID", "939803895") or 0)  # Telegram ID мастерицы (узнать: команда /id у бота)
 
 # --- Оформление ---
 SHOP_NAME = "DinaHandM"
