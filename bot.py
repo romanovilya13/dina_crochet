@@ -58,8 +58,8 @@ class APIError(Exception):
 class TelegramAPI:
     """Тонкая обёртка над Bot API (JSON поверх HTTPS, только urllib)."""
 
-    def __init__(self, token):
-        self.base = "https://api.telegram.org/bot%s/" % token
+    def __init__(self, token, base_url="https://api.telegram.org"):
+        self.base = "%s/bot%s/" % (base_url.rstrip("/"), token)
 
     def call(self, method, _socket_timeout=45, **params):
         params = {k: v for k, v in params.items() if v is not None}
@@ -104,8 +104,18 @@ class DB:
                 step TEXT NOT NULL,
                 data TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS consents(
+                user_id INTEGER PRIMARY KEY,
+                version TEXT NOT NULL,
+                given_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
             """
         )
+        # миграция старых баз: время последнего изменения диалога (для автоочистки незавершённых)
+        cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(state)")]
+        if "updated_at" not in cols:
+            self.conn.execute("ALTER TABLE state ADD COLUMN updated_at TEXT")
         self.conn.commit()
 
     # --- состояние диалога ---
@@ -117,9 +127,9 @@ class DB:
 
     def set_state(self, uid, step, data):
         self.conn.execute(
-            "INSERT INTO state(user_id, step, data) VALUES(?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET step=excluded.step, data=excluded.data",
-            (uid, step, json.dumps(data, ensure_ascii=False)),
+            "INSERT INTO state(user_id, step, data, updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET step=excluded.step, data=excluded.data, updated_at=excluded.updated_at",
+            (uid, step, json.dumps(data, ensure_ascii=False), now_iso()),
         )
         self.conn.commit()
 
@@ -195,8 +205,52 @@ class DB:
         rows = self.conn.execute("SELECT status, COUNT(*) AS n FROM orders GROUP BY status").fetchall()
         return {r["status"]: r["n"] for r in rows}
 
+    # --- согласия и удаление данных (ФЗ-152) ---
+    def give_consent(self, uid, version):
+        self.conn.execute(
+            "INSERT INTO consents(user_id, version, given_at, revoked_at) VALUES(?,?,?,NULL) "
+            "ON CONFLICT(user_id) DO UPDATE SET version=excluded.version, given_at=excluded.given_at, revoked_at=NULL",
+            (uid, version, now_iso()),
+        )
+        self.conn.commit()
+
+    def consent_row(self, uid):
+        return self.conn.execute("SELECT * FROM consents WHERE user_id=?", (uid,)).fetchone()
+
+    def consent_valid(self, uid, version):
+        row = self.consent_row(uid)
+        return bool(row) and row["revoked_at"] is None and row["version"] == version
+
+    def delete_user_data(self, uid):
+        """Удалить заявки и диалог пользователя, отозвать согласие. Возвращает номера удалённых заявок."""
+        ids = [r["id"] for r in self.conn.execute("SELECT id FROM orders WHERE user_id=?", (uid,))]
+        self.conn.execute("DELETE FROM orders WHERE user_id=?", (uid,))
+        self.conn.execute("DELETE FROM state WHERE user_id=?", (uid,))
+        self.conn.execute("UPDATE consents SET revoked_at=? WHERE user_id=?", (now_iso(), uid))
+        self.conn.commit()
+        return ids
+
+    def delete_order(self, oid):
+        cur = self.conn.execute("DELETE FROM orders WHERE id=?", (oid,))
+        self.conn.commit()
+        return cur.rowcount
+
+    def purge_orders_older(self, cutoff):
+        cur = self.conn.execute("DELETE FROM orders WHERE created_at < ?", (cutoff.isoformat(),))
+        self.conn.commit()
+        return cur.rowcount
+
+    def purge_states_older(self, cutoff):
+        cur = self.conn.execute("DELETE FROM state WHERE updated_at IS NULL OR updated_at < ?", (cutoff.isoformat(),))
+        self.conn.commit()
+        return cur.rowcount
+
 
 # ---------- вспомогательные функции ----------
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
 def esc(s):
     return html.escape(s or "", quote=False)
 
@@ -223,6 +277,7 @@ def menu_kb(admin=False):
         [btn("🧶 Каталог", "cat")],
         [btn("✍️ Заказать своё изделие", "order:custom")],
         [btn("📦 Мои заявки", "my"), btn("ℹ️ Как заказать", "how")],
+        [btn("🔒 Конфиденциальность", "priv")],
     ]
     if admin:
         rows.append([btn(ADMIN_BTN, "adm")])
@@ -330,6 +385,8 @@ class Bot:
 
         if step == "confirm":
             return self.send(chat, "Нажмите «Отправить» или «Отмена» под заявкой 👆")
+        if step == "consent":
+            return self.send(chat, "Нажмите «Согласен(на)» или «Не согласен(на)» под текстом согласия 👆")
 
         if not text:
             return self.send(chat, "Пожалуйста, ответьте текстом 🙂")
@@ -378,6 +435,18 @@ class Bot:
             return self.send(chat, "Укажите номер: /order 12")
         if cmd == "/myorders":
             return self.show_my_orders(chat, uid)
+        if cmd == "/privacy":
+            return self.show_privacy(chat)
+        if cmd == "/mydata":
+            return self.show_mydata(chat, uid)
+        if cmd == "/delete":
+            return self.confirm_delete(chat)
+        if cmd == "/forget" and self.is_admin(uid):
+            arg = parts[1] if len(parts) > 1 else ""
+            if not arg.isdigit():
+                return self.send(chat, "Укажите Telegram ID клиента: /forget 123456789")
+            ids = self.db.delete_user_data(int(arg))
+            return self.send(chat, "Удалено заявок: %d. Согласие клиента отозвано, диалог очищен." % len(ids))
         return self.send(chat, "Не знаю такой команды. Нажмите кнопку ниже 👇", self.menu(chat))
 
     # ----- коллбэки -----
@@ -392,7 +461,7 @@ class Bot:
 
         if data.startswith("st:"):
             return self.owner_status(cb, data)
-        if data == "adm" or data.startswith(("al:", "ao:", "as:", "ap:")):
+        if data == "adm" or data.startswith(("al:", "ao:", "as:", "ap:", "ad:", "ay:")):
             return self.admin_callback(cb, data)
 
         self.answer_cb(cb["id"])
@@ -417,6 +486,18 @@ class Bot:
         elif data == "cancel":
             self.db.clear_state(uid)
             self.send(chat, "Заявка отменена. Возвращаемся в меню.", self.menu(chat))
+        elif data == "consent:yes":
+            self.answer_consent(chat, user, True)
+        elif data == "consent:no":
+            self.answer_consent(chat, user, False)
+        elif data == "priv":
+            self.show_privacy(chat)
+        elif data == "mydata":
+            self.show_mydata(chat, uid)
+        elif data == "delete":
+            self.confirm_delete(chat)
+        elif data == "del:yes":
+            self.do_delete(chat, uid)
         elif data == "my":
             self.show_my_orders(chat, uid)
         elif data == "how":
@@ -445,6 +526,8 @@ class Bot:
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         if self.db.count_since(uid, since) >= self.cfg.MAX_ORDERS_PER_DAY:
             return self.send(chat, "Вы уже отправили несколько заявок за сутки — мастерица скоро ответит. Попробуйте завтра 🙂", self.menu(chat))
+        if not self.has_consent(uid):
+            return self.ask_consent(chat, uid, what)
         if what == "custom":
             self.db.set_state(uid, "custom_desc", {})
             return self.send(chat, "Расскажите, что хотите связать: что это за изделие, для кого, в каком стиле?\n(Отменить: /cancel)")
@@ -576,6 +659,95 @@ class Bot:
             log.warning("edit failed: %s", e)
         self.notify_client(o, status)
 
+    # ----- персональные данные (ФЗ-152) -----
+    def fmt_time(self, iso):
+        tz = timezone(timedelta(hours=self.cfg.TIMEZONE_HOURS))
+        return datetime.fromisoformat(iso).astimezone(tz).strftime("%d.%m.%Y %H:%M")
+
+    def has_consent(self, uid):
+        return self.db.consent_valid(uid, self.cfg.CONSENT_VERSION)
+
+    def ask_consent(self, chat, uid, pending):
+        """Согласие показывается отдельным сообщением и принимается отдельным нажатием кнопки."""
+        c = self.cfg
+        self.db.set_state(uid, "consent", {"pending": pending})
+        rows = [[btn("✅ Согласен(на) на обработку данных", "consent:yes")]]
+        if c.PRIVACY_URL:
+            rows.append([btn("📄 Политика обработки данных", url=c.PRIVACY_URL)])
+        rows.append([btn("✖️ Не согласен(на)", "consent:no")])
+        text = c.CONSENT_TEXT.format(operator=esc(c.OPERATOR_NAME), contact=esc(c.OPERATOR_CONTACT), days=c.RETENTION_DAYS)
+        self.send(chat, text, kb(*rows))
+
+    def answer_consent(self, chat, user, agreed):
+        uid = user["id"]
+        st = self.db.get_state(uid)
+        if not st or st["step"] != "consent":
+            return self.send(chat, "Нажмите «Заказать» ещё раз, чтобы увидеть условия.", self.menu(chat))
+        self.db.clear_state(uid)
+        if not agreed:
+            return self.send(
+                chat,
+                "Без согласия на обработку данных мы не можем принять заявку. Каталог можно смотреть и так. "
+                "Если удобнее — свяжитесь напрямую: %s" % esc(self.cfg.OPERATOR_CONTACT),
+                self.menu(chat),
+            )
+        self.db.give_consent(uid, self.cfg.CONSENT_VERSION)
+        self.start_order(chat, user, st["data"].get("pending", "custom"))
+
+    def show_privacy(self, chat):
+        c = self.cfg
+        text = c.PRIVACY_SUMMARY.format(operator=esc(c.OPERATOR_NAME), contact=esc(c.OPERATOR_CONTACT),
+                                        days=c.RETENTION_DAYS, place=esc(c.STORAGE_PLACE))
+        rows = []
+        if c.PRIVACY_URL:
+            rows.append([btn("📄 Полная политика", url=c.PRIVACY_URL)])
+        rows.append([btn("📋 Мои данные", "mydata"), btn("🗑 Удалить мои данные", "delete")])
+        rows.append([btn(MENU_BTN, "menu")])
+        self.send(chat, text, kb(*rows))
+
+    def show_mydata(self, chat, uid):
+        row = self.db.consent_row(uid)
+        orders = self.db.recent_orders(user_id=uid, limit=20)
+        if not row and not orders:
+            return self.send(chat, "Мы не храним о вас никаких данных.", self.menu(chat))
+        if row and not row["revoked_at"]:
+            head = "Согласие на обработку: дано %s (версия %s)." % (self.fmt_time(row["given_at"]), esc(row["version"]))
+        elif row:
+            head = "Согласие отозвано %s." % self.fmt_time(row["revoked_at"])
+        else:
+            head = "Согласие не давалось."
+        self.send(chat, "<b>Что мы храним о вас</b>\n%s\nЗаявок: %d." % (head, len(orders)))
+        for o in orders:
+            self.send(chat, self.order_text(o))
+        self.send(chat, "Удалить все эти данные и отозвать согласие?", kb(
+            [btn("🗑 Удалить мои данные", "delete")], [btn(MENU_BTN, "menu")]))
+
+    def confirm_delete(self, chat):
+        self.send(chat, "Удалить все ваши данные? Ваши заявки (в том числе ещё не выполненные) будут безвозвратно "
+                        "удалены, согласие на обработку будет отозвано.", kb(
+            [btn("🗑 Да, удалить", "del:yes")], [btn("Отмена", "menu")]))
+
+    def do_delete(self, chat, uid):
+        ids = self.db.delete_user_data(uid)
+        self.send(chat, "Готово: ваши данные удалены, согласие отозвано. Если захотите сделать заказ позже — "
+                        "просто начните заново.", self.menu(chat))
+        if ids:
+            note = ("ℹ️ Клиент отозвал согласие на обработку данных. Заявки удалены из базы: %s.\n"
+                    "Удалите и связанные сообщения в своём чате с ботом." % ", ".join("№%d" % i for i in ids))
+            for admin in sorted(self.admin_ids()):
+                self.send(admin, note)
+
+    def housekeeping(self):
+        """Автоудаление: заявки старше RETENTION_DAYS и забытые незавершённые диалоги (старше суток)."""
+        now = datetime.now(timezone.utc)
+        orders = 0
+        if self.cfg.RETENTION_DAYS:
+            orders = self.db.purge_orders_older(now - timedelta(days=self.cfg.RETENTION_DAYS))
+        states = self.db.purge_states_older(now - timedelta(hours=24))
+        if orders or states:
+            log.info("Очистка: удалено заявок %d, незавершённых диалогов %d", orders, states)
+        return orders, states
+
     def notify_client(self, o, status):
         """Уведомить клиента о смене статуса (для возврата в «новая» уведомления нет)."""
         note = CLIENT_NOTES.get(status)
@@ -633,6 +805,7 @@ class Bot:
         rows = [sb[0:2], sb[2:4], sb[4:], [btn("💬 Написать клиенту", url=link)]]
         if o["photo_file_id"]:
             rows.append([btn("📷 Показать фото-референс", "ap:%d" % oid)])
+        rows.append([btn("🗑 Удалить заявку", "ad:%d:%s:%d" % (oid, flt, page))])
         rows.append([btn("← К списку", "al:%s:%d" % (flt, page)), btn("🛠 Панель", "adm")])
         text = self.order_text(o) + "\n\n<i>Смена статуса уведомит клиента (кроме возврата в «новая»).</i>"
         return text, kb(*rows)
@@ -667,6 +840,18 @@ class Bot:
                                       caption="Референс к заявке №%d" % o["id"])
                     except APIError as e:
                         self.send(chat, "Не удалось показать фото: %s" % esc(str(e)))
+            elif parts[0] == "ad":
+                self.answer_cb(cb["id"])
+                oid, flt, page = int(parts[1]), parts[2], int(parts[3])
+                self.send(chat, "Удалить заявку №%d безвозвратно? Это удалит и данные клиента из этой заявки." % oid, kb(
+                    [btn("🗑 Да, удалить", "ay:%d:%s:%d" % (oid, flt, page))],
+                    [btn("Отмена", "ao:%d:%s:%d" % (oid, flt, page))],
+                ))
+            elif parts[0] == "ay":
+                oid, flt, page = int(parts[1]), parts[2], int(parts[3])
+                deleted = self.db.delete_order(oid)
+                self.answer_cb(cb["id"], "Заявка удалена" if deleted else "Заявка не найдена")
+                self.show_admin_list(chat, flt, page)
             elif parts[0] == "as":
                 oid, status, flt, page = int(parts[1]), parts[2], parts[3], int(parts[4])
                 o = self.db.get_order(oid)
@@ -703,8 +888,13 @@ def run():
     if not config.OWNER_ID and not config.ADMIN_IDS:
         log.warning("Администраторы не заданы: напишите боту /id, затем перезапустите с OWNER_ID=<ваш id> "
                     "(и при необходимости ADMIN_IDS=id1,id2)")
-    api = TelegramAPI(config.BOT_TOKEN)
+    api = TelegramAPI(config.BOT_TOKEN, config.API_URL)
     bot = Bot(api, DB(config.DB_PATH))
+    if "ЗАПОЛНИТЕ" in config.OPERATOR_NAME or "ЗАПОЛНИТЕ" in config.OPERATOR_CONTACT:
+        log.warning("В config.py не заполнены данные оператора (OPERATOR_NAME / OPERATOR_CONTACT) — "
+                    "до запуска для клиентов заполните их, иначе согласие будет неполным")
+    if not config.PRIVACY_URL:
+        log.warning("PRIVACY_URL не задан: опубликуйте политику обработки персональных данных и укажите ссылку")
     try:
         api.call("deleteWebhook")
         me = api.call("getMe")
@@ -713,7 +903,14 @@ def run():
         sys.exit("Не удалось подключиться к Telegram: %s" % e)
 
     offset = None
+    last_cleanup = 0.0
     while True:
+        if time.time() - last_cleanup > 3600:  # автоудаление по сроку хранения — раз в час
+            last_cleanup = time.time()
+            try:
+                bot.housekeeping()
+            except Exception:
+                log.exception("Ошибка автоочистки")
         try:
             # timeout=30 — долгий опрос на стороне Telegram; сокет ждёт чуть дольше (45 с)
             updates = api.call("getUpdates", offset=offset, timeout=30,
