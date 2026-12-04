@@ -37,6 +37,19 @@ CLIENT_NOTES = {
 
 DEADLINES = {"free": "Не срочно", "month": "В течение месяца", "date": "К определённой дате"}
 
+STATUS_ORDER = ["new", "accepted", "clarify", "done", "rejected"]
+FILTERS = {
+    "all": "📋 Все заявки",
+    "new": "🆕 Новые",
+    "accepted": "✅ Принятые",
+    "clarify": "❓ На уточнении",
+    "done": "🎁 Готовые",
+    "rejected": "❌ Отказ",
+}
+PAGE_SIZE = 8
+MENU_BTN = "🏠 Главное меню"
+ADMIN_BTN = "🛠 Админ-панель"
+
 
 class APIError(Exception):
     pass
@@ -163,6 +176,25 @@ class DB:
         ).fetchone()
         return row["n"]
 
+    def list_orders(self, status=None, limit=PAGE_SIZE, offset=0):
+        sql, args = "SELECT * FROM orders", []
+        if status:
+            sql += " WHERE status=?"
+            args.append(status)
+        sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+        return self.conn.execute(sql, args + [limit, offset]).fetchall()
+
+    def count_orders(self, status=None):
+        if status:
+            row = self.conn.execute("SELECT COUNT(*) AS n FROM orders WHERE status=?", (status,)).fetchone()
+        else:
+            row = self.conn.execute("SELECT COUNT(*) AS n FROM orders").fetchone()
+        return row["n"]
+
+    def stats(self):
+        rows = self.conn.execute("SELECT status, COUNT(*) AS n FROM orders GROUP BY status").fetchall()
+        return {r["status"]: r["n"] for r in rows}
+
 
 # ---------- вспомогательные функции ----------
 def esc(s):
@@ -186,12 +218,23 @@ def kb(*rows):
     return {"inline_keyboard": [list(r) for r in rows]}
 
 
-def menu_kb():
-    return kb(
+def menu_kb(admin=False):
+    rows = [
         [btn("🧶 Каталог", "cat")],
         [btn("✍️ Заказать своё изделие", "order:custom")],
         [btn("📦 Мои заявки", "my"), btn("ℹ️ Как заказать", "how")],
-    )
+    ]
+    if admin:
+        rows.append([btn(ADMIN_BTN, "adm")])
+    return kb(*rows)
+
+
+def reply_kb(admin=False):
+    """Постоянная кнопка внизу экрана (остаётся, пока пользователь её не скроет)."""
+    row = [{"text": MENU_BTN}]
+    if admin:
+        row.append({"text": ADMIN_BTN})
+    return {"keyboard": [row], "resize_keyboard": True, "is_persistent": True}
 
 
 class Bot:
@@ -233,8 +276,16 @@ class Bot:
         elif "message" in upd:
             self.handle_message(upd["message"])
 
-    def is_owner(self, uid):
-        return bool(self.cfg.OWNER_ID) and uid == self.cfg.OWNER_ID
+    def admin_ids(self):
+        ids = [self.cfg.OWNER_ID] + list(getattr(self.cfg, "ADMIN_IDS", []))
+        return {i for i in ids if i}
+
+    def is_admin(self, uid):
+        return uid in self.admin_ids()
+
+    def menu(self, chat_id):
+        """Главное меню; администраторам добавляется кнопка админ-панели (в личке chat_id == user_id)."""
+        return menu_kb(self.is_admin(chat_id))
 
     # ----- сообщения -----
     def handle_message(self, m):
@@ -245,16 +296,24 @@ class Bot:
         uid = user["id"]
         text = (m.get("text") or "").strip()
 
+        if text == MENU_BTN:
+            had_order = self.db.get_state(uid) is not None
+            self.db.clear_state(uid)
+            return self.send(chat, "Заявка отменена. Чем могу помочь?" if had_order else "Чем могу помочь?", self.menu(chat))
+        if text == ADMIN_BTN and self.is_admin(uid):
+            self.db.clear_state(uid)
+            return self.show_admin(chat)
+
         if text.startswith("/"):
             return self.handle_command(m, text)
 
         st = self.db.get_state(uid)
         if not st:
-            if m.get("photo") and self.is_owner(uid):
+            if m.get("photo") and self.is_admin(uid):
                 fid = m["photo"][-1]["file_id"]
                 self.send(chat, "file_id этой фотографии (вставьте в поле photo в config.py):\n<code>%s</code>" % esc(fid))
             else:
-                self.send(chat, "Нажмите кнопку ниже 👇", menu_kb())
+                self.send(chat, "Нажмите кнопку ниже 👇", self.menu(chat))
             return
 
         step, data = st["step"], st["data"]
@@ -298,25 +357,28 @@ class Bot:
         if cmd == "/start":
             self.db.clear_state(uid)
             payload = parts[1] if len(parts) > 1 else ""
+            reply = reply_kb(self.is_admin(uid))
             if payload.startswith("item_") and payload[5:] in self.catalog:
-                return self.show_item(chat, payload[5:])
-            return self.send(chat, self.cfg.WELCOME.format(shop=esc(self.cfg.SHOP_NAME)), menu_kb())
+                self.show_item(chat, payload[5:])
+                return self.send(chat, "Меню всегда под рукой 👇", reply)
+            self.send(chat, self.cfg.WELCOME.format(shop=esc(self.cfg.SHOP_NAME)), reply)
+            return self.send(chat, "Что хотите сделать?", self.menu(chat))
         if cmd == "/id":
             return self.send(chat, "Ваш Telegram ID: <code>%d</code>" % uid)
         if cmd == "/cancel":
             self.db.clear_state(uid)
-            return self.send(chat, "Хорошо, отменила. Возвращаемся в меню.", menu_kb())
-        if cmd == "/orders" and self.is_owner(uid):
-            rows = self.db.recent_orders(open_only=True, limit=15)
-            if not rows:
-                return self.send(chat, "Открытых заявок нет 🎉")
-            lines = ["<b>Открытые заявки</b>"]
-            for r in rows:
-                lines.append("№%d · %s · %s · %s" % (r["id"], STATUS_LABELS[r["status"]], esc(r["full_name"]), esc(r["item"])[:60]))
-            return self.send(chat, "\n".join(lines))
+            return self.send(chat, "Хорошо, отменила. Возвращаемся в меню.", self.menu(chat))
+        if cmd == "/admin" and self.is_admin(uid):
+            return self.show_admin(chat)
+        if cmd == "/orders" and self.is_admin(uid):
+            return self.show_admin_list(chat, "new", 0)
+        if cmd == "/order" and self.is_admin(uid):
+            if len(parts) > 1 and parts[1].lstrip("№#").isdigit():
+                return self.show_admin_order(chat, int(parts[1].lstrip("№#")), "all", 0)
+            return self.send(chat, "Укажите номер: /order 12")
         if cmd == "/myorders":
             return self.show_my_orders(chat, uid)
-        return self.send(chat, "Не знаю такой команды. Нажмите кнопку ниже 👇", menu_kb())
+        return self.send(chat, "Не знаю такой команды. Нажмите кнопку ниже 👇", self.menu(chat))
 
     # ----- коллбэки -----
     def handle_callback(self, cb):
@@ -330,12 +392,14 @@ class Bot:
 
         if data.startswith("st:"):
             return self.owner_status(cb, data)
+        if data == "adm" or data.startswith(("al:", "ao:", "as:", "ap:")):
+            return self.admin_callback(cb, data)
 
         self.answer_cb(cb["id"])
 
         if data == "menu":
             self.db.clear_state(uid)
-            self.send(chat, "Чем могу помочь?", menu_kb())
+            self.send(chat, "Чем могу помочь?", self.menu(chat))
         elif data == "cat":
             self.show_catalog(chat)
         elif data.startswith("item:"):
@@ -352,25 +416,27 @@ class Bot:
             self.confirm_order(chat, user)
         elif data == "cancel":
             self.db.clear_state(uid)
-            self.send(chat, "Заявка отменена. Возвращаемся в меню.", menu_kb())
+            self.send(chat, "Заявка отменена. Возвращаемся в меню.", self.menu(chat))
         elif data == "my":
             self.show_my_orders(chat, uid)
         elif data == "how":
-            self.send(chat, self.cfg.HOW_IT_WORKS, kb([btn("🧶 Каталог", "cat")], [btn("✍️ Заказать своё", "order:custom")]))
+            self.send(chat, self.cfg.HOW_IT_WORKS, kb(
+                [btn("🧶 Каталог", "cat")], [btn("✍️ Заказать своё", "order:custom")], [btn(MENU_BTN, "menu")]))
 
     # ----- каталог -----
     def show_catalog(self, chat):
         rows = [[btn("%s · от %s %s" % (i["title"], i["price_from"], self.cfg.CURRENCY), "item:" + i["id"])] for i in self.cfg.CATALOG]
         rows.append([btn("✍️ Нужно что-то особенное", "order:custom")])
+        rows.append([btn(MENU_BTN, "menu")])
         self.send(chat, "<b>Каталог</b>\nВыберите изделие, чтобы посмотреть подробности:", kb(*rows))
 
     def show_item(self, chat, item_id):
         item = self.catalog.get(item_id)
         if not item:
-            return self.send(chat, "Это изделие больше не в каталоге.", menu_kb())
+            return self.send(chat, "Это изделие больше не в каталоге.", self.menu(chat))
         text = "<b>%s</b>\n%s\n\n💰 от %s %s (ориентир — точную цену назовёт мастерица)" % (
             esc(item["title"]), esc(item["desc"]), item["price_from"], self.cfg.CURRENCY)
-        markup = kb([btn("🧶 Заказать такое", "order:" + item_id)], [btn("← Каталог", "cat")])
+        markup = kb([btn("🧶 Заказать такое", "order:" + item_id)], [btn("← Каталог", "cat")], [btn(MENU_BTN, "menu")])
         self.send(chat, text, markup, photo=item.get("photo") or None)
 
     # ----- оформление заявки -----
@@ -378,13 +444,13 @@ class Bot:
         uid = user["id"]
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         if self.db.count_since(uid, since) >= self.cfg.MAX_ORDERS_PER_DAY:
-            return self.send(chat, "Вы уже отправили несколько заявок за сутки — мастерица скоро ответит. Попробуйте завтра 🙂", menu_kb())
+            return self.send(chat, "Вы уже отправили несколько заявок за сутки — мастерица скоро ответит. Попробуйте завтра 🙂", self.menu(chat))
         if what == "custom":
             self.db.set_state(uid, "custom_desc", {})
             return self.send(chat, "Расскажите, что хотите связать: что это за изделие, для кого, в каком стиле?\n(Отменить: /cancel)")
         item = self.catalog.get(what)
         if not item:
-            return self.send(chat, "Это изделие больше не в каталоге.", menu_kb())
+            return self.send(chat, "Это изделие больше не в каталоге.", self.menu(chat))
         self.next_step(chat, uid, {"item": item["title"]}, "colors")
 
     def next_step(self, chat, uid, data, step):
@@ -443,7 +509,7 @@ class Bot:
             return
         oid = self.db.create_order(user, st["data"])
         self.db.clear_state(uid)
-        self.send(chat, "Заявка №%d отправлена! 🧶 Мастерица ответит вам в ближайшее время — следите за сообщениями в этом чате." % oid, menu_kb())
+        self.send(chat, "Заявка №%d отправлена! 🧶 Мастерица ответит вам в ближайшее время — следите за сообщениями в этом чате." % oid, self.menu(chat))
         self.notify_owner(self.db.get_order(oid))
 
     # ----- мастерица -----
@@ -474,18 +540,20 @@ class Bot:
         )
 
     def notify_owner(self, o):
-        if not self.cfg.OWNER_ID:
-            log.warning("OWNER_ID не задан — заявка №%d сохранена, но уведомление не отправлено", o["id"])
+        admins = self.admin_ids()
+        if not admins:
+            log.warning("OWNER_ID/ADMIN_IDS не заданы — заявка №%d сохранена, но уведомление не отправлено", o["id"])
             return
-        self.send(self.cfg.OWNER_ID, self.order_text(o), self.owner_kb(o))
-        if o["photo_file_id"]:
-            try:
-                self.api.call("sendPhoto", chat_id=self.cfg.OWNER_ID, photo=o["photo_file_id"], caption="Референс к заявке №%d" % o["id"])
-            except APIError as e:
-                log.warning("не удалось отправить фото: %s", e)
+        for admin in sorted(admins):
+            self.send(admin, self.order_text(o), self.owner_kb(o))
+            if o["photo_file_id"]:
+                try:
+                    self.api.call("sendPhoto", chat_id=admin, photo=o["photo_file_id"], caption="Референс к заявке №%d" % o["id"])
+                except APIError as e:
+                    log.warning("не удалось отправить фото: %s", e)
 
     def owner_status(self, cb, data):
-        if not self.is_owner(cb["from"]["id"]):
+        if not self.is_admin(cb["from"]["id"]):
             return self.answer_cb(cb["id"], "Эта кнопка только для мастерицы")
         try:
             _, oid, status = data.split(":")
@@ -506,24 +574,135 @@ class Bot:
                           text=self.order_text(o), parse_mode="HTML", reply_markup=self.owner_kb(o))
         except APIError as e:
             log.warning("edit failed: %s", e)
-        self.send(o["user_id"], CLIENT_NOTES[status].format(id=oid), menu_kb())
+        self.notify_client(o, status)
+
+    def notify_client(self, o, status):
+        """Уведомить клиента о смене статуса (для возврата в «новая» уведомления нет)."""
+        note = CLIENT_NOTES.get(status)
+        if note:
+            self.send(o["user_id"], note.format(id=o["id"]), self.menu(o["user_id"]))
+
+    # ----- админ-панель -----
+    def show_admin(self, chat):
+        s = self.db.stats()
+        total = sum(s.values())
+        lines = ["<b>🛠 Админ-панель</b>", "Всего заявок: %d" % total]
+        lines += ["%s: %d" % (STATUS_LABELS[k], s.get(k, 0)) for k in STATUS_ORDER]
+        self.send(chat, "\n".join(lines), kb(
+            [btn("🆕 Новые (%d)" % s.get("new", 0), "al:new:0"), btn("📋 Все (%d)" % total, "al:all:0")],
+            [btn("✅ Принятые", "al:accepted:0"), btn("❓ Уточнение", "al:clarify:0")],
+            [btn("🎁 Готовые", "al:done:0"), btn("❌ Отказ", "al:rejected:0")],
+            [btn(MENU_BTN, "menu")],
+        ))
+
+    def show_admin_list(self, chat, flt, page):
+        if flt not in FILTERS:
+            flt = "all"
+        status = None if flt == "all" else flt
+        total = self.db.count_orders(status)
+        if not total:
+            return self.send(chat, "<b>%s</b>\nЗаявок нет." % FILTERS[flt], kb([btn("← Админ-панель", "adm")]))
+        pages = -(-total // PAGE_SIZE)
+        page = min(max(page, 0), pages - 1)
+        rows = self.db.list_orders(status, PAGE_SIZE, page * PAGE_SIZE)
+        lines = ["<b>%s</b> · стр. %d из %d" % (FILTERS[flt], page + 1, pages)]
+        for r in rows:
+            lines.append("№%d · %s · %s · %s" % (
+                r["id"], STATUS_LABELS[r["status"]].split()[0], esc(r["full_name"]) or "—", esc(r["item"])[:40]))
+        lines.append("\nНажмите номер заявки, чтобы открыть её.")
+        buttons = [btn("№%d" % r["id"], "ao:%d:%s:%d" % (r["id"], flt, page)) for r in rows]
+        markup = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+        nav = []
+        if page > 0:
+            nav.append(btn("← Назад", "al:%s:%d" % (flt, page - 1)))
+        if page < pages - 1:
+            nav.append(btn("Вперёд →", "al:%s:%d" % (flt, page + 1)))
+        if nav:
+            markup.append(nav)
+        markup.append([btn("← Админ-панель", "adm")])
+        self.send(chat, "\n".join(lines), kb(*markup))
+
+    def admin_order_view(self, oid, flt, page):
+        """Текст и кнопки карточки заявки в админ-панели (или None, если заявки нет)."""
+        o = self.db.get_order(oid)
+        if not o:
+            return None, None
+        sb = [btn(("• " if o["status"] == s else "") + STATUS_LABELS[s], "as:%d:%s:%s:%d" % (oid, s, flt, page))
+              for s in STATUS_ORDER]
+        link = "https://t.me/%s" % o["username"] if o["username"] else "tg://user?id=%d" % o["user_id"]
+        rows = [sb[0:2], sb[2:4], sb[4:], [btn("💬 Написать клиенту", url=link)]]
+        if o["photo_file_id"]:
+            rows.append([btn("📷 Показать фото-референс", "ap:%d" % oid)])
+        rows.append([btn("← К списку", "al:%s:%d" % (flt, page)), btn("🛠 Панель", "adm")])
+        text = self.order_text(o) + "\n\n<i>Смена статуса уведомит клиента (кроме возврата в «новая»).</i>"
+        return text, kb(*rows)
+
+    def show_admin_order(self, chat, oid, flt, page):
+        text, markup = self.admin_order_view(oid, flt, page)
+        if text is None:
+            return self.send(chat, "Заявка №%d не найдена." % oid)
+        self.send(chat, text, markup)
+
+    def admin_callback(self, cb, data):
+        if not self.is_admin(cb["from"]["id"]):
+            return self.answer_cb(cb["id"], "Только для администратора")
+        chat = cb["message"]["chat"]["id"]
+        parts = data.split(":")
+        try:
+            if data == "adm":
+                self.answer_cb(cb["id"])
+                self.show_admin(chat)
+            elif parts[0] == "al":
+                self.answer_cb(cb["id"])
+                self.show_admin_list(chat, parts[1], int(parts[2]))
+            elif parts[0] == "ao":
+                self.answer_cb(cb["id"])
+                self.show_admin_order(chat, int(parts[1]), parts[2], int(parts[3]))
+            elif parts[0] == "ap":
+                self.answer_cb(cb["id"])
+                o = self.db.get_order(int(parts[1]))
+                if o and o["photo_file_id"]:
+                    try:
+                        self.api.call("sendPhoto", chat_id=chat, photo=o["photo_file_id"],
+                                      caption="Референс к заявке №%d" % o["id"])
+                    except APIError as e:
+                        self.send(chat, "Не удалось показать фото: %s" % esc(str(e)))
+            elif parts[0] == "as":
+                oid, status, flt, page = int(parts[1]), parts[2], parts[3], int(parts[4])
+                o = self.db.get_order(oid)
+                if not o or status not in STATUS_LABELS:
+                    return self.answer_cb(cb["id"], "Заявка не найдена")
+                if o["status"] == status:
+                    return self.answer_cb(cb["id"], "Этот статус уже стоит")
+                self.db.set_status(oid, status)
+                self.answer_cb(cb["id"], "Статус обновлён" + ("" if status in CLIENT_NOTES else " (клиент не уведомлён)"))
+                self.notify_client(self.db.get_order(oid), status)
+                text, markup = self.admin_order_view(oid, flt, page)
+                try:
+                    self.api.call("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
+                                  text=text, parse_mode="HTML", reply_markup=markup)
+                except APIError as e:
+                    log.warning("edit failed: %s", e)
+        except (ValueError, IndexError):
+            self.answer_cb(cb["id"])
 
     def show_my_orders(self, chat, uid):
         rows = self.db.recent_orders(user_id=uid, limit=5)
         if not rows:
-            return self.send(chat, "У вас пока нет заявок.", menu_kb())
+            return self.send(chat, "У вас пока нет заявок.", self.menu(chat))
         lines = ["<b>Ваши заявки</b>"]
         for r in rows:
             lines.append("№%d · %s · %s" % (r["id"], STATUS_LABELS[r["status"]], esc(r["item"])[:60]))
-        self.send(chat, "\n".join(lines), menu_kb())
+        self.send(chat, "\n".join(lines), self.menu(chat))
 
 
 def run():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if not config.BOT_TOKEN:
         sys.exit("Не задан BOT_TOKEN (переменная окружения). Токен выдаёт @BotFather.")
-    if not config.OWNER_ID:
-        log.warning("OWNER_ID не задан: напишите боту /id, затем перезапустите с OWNER_ID=<ваш id>")
+    if not config.OWNER_ID and not config.ADMIN_IDS:
+        log.warning("Администраторы не заданы: напишите боту /id, затем перезапустите с OWNER_ID=<ваш id> "
+                    "(и при необходимости ADMIN_IDS=id1,id2)")
     api = TelegramAPI(config.BOT_TOKEN)
     bot = Bot(api, DB(config.DB_PATH))
     try:
