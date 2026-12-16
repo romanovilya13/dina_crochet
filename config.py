@@ -14,8 +14,8 @@ ADMIN_IDS = [int(x) for x in os.environ.get("ADMIN_IDS", "").replace(";", ",").s
 API_URL = os.environ.get("TELEGRAM_API_URL", "https://api.telegram.org")
 
 # --- Персональные данные (ФЗ-152): ЗАПОЛНИТЕ ПЕРЕД ЗАПУСКОМ ДЛЯ КЛИЕНТОВ ---
-OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "ФИО мастерицы (самозанятая/ИП) — ЗАПОЛНИТЕ")
-OPERATOR_CONTACT = os.environ.get("OPERATOR_CONTACT", "@username или e-mail для обращений — ЗАПОЛНИТЕ")
+OPERATOR_NAME = os.environ.get("OPERATOR_NAME", "Дина")
+OPERATOR_CONTACT = os.environ.get("OPERATOR_CONTACT", "@ave_di8")
 PRIVACY_URL = os.environ.get("PRIVACY_URL", "")   # ссылка на опубликованную Политику (шаблон: docs/)
 STORAGE_PLACE = "на серверах, расположенных на территории Российской Федерации"  # должно быть правдой!
 RETENTION_DAYS = 365      # через сколько дней после создания заявки она автоматически удаляется (0 = не удалять)
